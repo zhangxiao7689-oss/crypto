@@ -149,19 +149,12 @@ def detect_proxy(argv):
 
 
 def candles_to_df(candles):
-    rows = []
-    for candle in candles:
-        rows.append([
-            int(candle[0]),
-            float(candle[1]),
-            float(candle[2]),
-            float(candle[3]),
-            float(candle[4]),
-            float(candle[6]),
-        ])
-    df = pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "vol"])
-    if df.empty:
-        return df
+    columns = ["ts", "open", "high", "low", "close", "vol", "volCcy", "volCcyQuote", "confirm"]
+    df = pd.DataFrame(candles, columns=columns)
+    df["confirm"] = df["confirm"].astype(str)
+    df = df.loc[df["confirm"] == "1"].copy()
+    for column in columns[:-1]:
+        df[column] = pd.to_numeric(df[column], errors="coerce")
     return df.sort_values("ts").drop_duplicates(subset=["ts"]).reset_index(drop=True)
 
 
@@ -181,15 +174,19 @@ def find_latest_trigger(inst_id):
 
         for candle in batch:
             ts = int(candle[0])
-            if ts in seen_ts:
+            if str(candle[-1]) != "1" or ts in seen_ts:
                 continue
             seen_ts.add(ts)
             candles.append(candle)
 
         df = candles_to_df(candles)
-        if len(df) >= TRIGGER_MA_WINDOW:
-            df["vol_ma"] = df["vol"].rolling(window=TRIGGER_MA_WINDOW).mean()
-            triggers = df[df["vol"] > df["vol_ma"] * TRIGGER_VOL_MULTIPLIER]
+        if len(df) > TRIGGER_MA_WINDOW:
+            # OKX 的 vol 是合约张数，点火检测和近似 POC 使用同一单位。
+            df["vol_ma"] = df["vol"].shift(1).rolling(window=TRIGGER_MA_WINDOW).mean()
+            triggers = df.loc[
+                (df["vol"] > df["vol_ma"] * TRIGGER_VOL_MULTIPLIER)
+                & df[["open", "close"]].apply(np.isfinite).all(axis=1)
+            ]
             if not triggers.empty:
                 return triggers.iloc[-1]
 
@@ -215,7 +212,7 @@ def fetch_1m_data_since(inst_id, start_ts):
 
         for candle in batch:
             ts = int(candle[0])
-            if ts < start_ts or ts in seen_ts:
+            if str(candle[-1]) != "1" or ts < start_ts or ts in seen_ts:
                 continue
             seen_ts.add(ts)
             candles.append(candle)
@@ -228,22 +225,45 @@ def fetch_1m_data_since(inst_id, start_ts):
     return candles_to_df(candles)
 
 
-def compute_poc(df_1m):
-    price_min = df_1m["low"].min()
-    price_max = df_1m["high"].max()
+def compute_approximate_poc(df_1m):
+    if df_1m.empty:
+        return None
+
+    candles = df_1m[["low", "high", "vol"]].apply(pd.to_numeric, errors="coerce")
+    valid = np.isfinite(candles).all(axis=1) & (candles["high"] >= candles["low"]) & (candles["vol"] > 0)
+    candles = candles.loc[valid]
+    if candles.empty:
+        return None
+
+    price_min = candles["low"].min()
+    price_max = candles["high"].max()
     if price_min == price_max:
-        return price_min
+        return float(price_min)
 
-    bins = np.linspace(price_min, price_max, 150)
-    v_profile = np.zeros(len(bins) - 1)
+    edges = np.linspace(price_min, price_max, 150)
+    profile = np.zeros(len(edges) - 1)
+    # 按最大成交量归一化，避免累加溢出，同时保留价格箱之间的相对权重。
+    scale = candles["vol"].max()
+    for row in candles.itertuples(index=False):
+        weight = row.vol / scale
+        if row.low == row.high:
+            index = np.searchsorted(edges, row.low, side="right") - 1
+            profile[min(index, len(profile) - 1)] += weight
+            continue
 
-    for row in df_1m.itertuples():
-        mask = (bins[:-1] < row.high) & (bins[1:] > row.low)
-        if mask.any():
-            v_profile[mask] += row.vol / mask.sum()
+        covered = (edges[:-1] < row.high) & (edges[1:] > row.low)
+        profile[covered] += weight / covered.sum()
 
-    max_idx = int(np.argmax(v_profile))
-    return (bins[max_idx] + bins[max_idx + 1]) / 2
+    index = int(np.argmax(profile))
+    return float(edges[index] / 2 + edges[index + 1] / 2)
+
+
+def ignition_candle_direction(open_price, close_price):
+    if close_price > open_price:
+        return "UP_CANDLE"
+    if close_price < open_price:
+        return "DOWN_CANDLE"
+    return "DOJI"
 
 
 def run_scanner():
@@ -266,24 +286,28 @@ def run_scanner():
             return
 
         start_ts = int(trigger["ts"])
-        direction = "LONG" if trigger["close"] > trigger["open"] else "SHORT"
+        direction = ignition_candle_direction(trigger["open"], trigger["close"])
 
         df_1m = fetch_1m_data_since(inst_id, start_ts)
         if df_1m.empty:
-            print("❌ 点火点之后没有拿到足够的 1 分钟数据，无法计算 POC。")
+            print("❌ 点火点之后没有拿到足够的 1 分钟数据，无法计算近似POC。")
             return
 
-        poc = compute_poc(df_1m)
+        poc = compute_approximate_poc(df_1m)
+        if poc is None:
+            print("❌ 没有有效的 1 分钟成交量数据，无法计算近似POC。")
+            return
         latest = df_1m.iloc[-1]
         current_price = float(latest["close"])
 
         print("\n========== 扫描结果 ==========")
         print(f"交易对: {inst_id}")
         print(f"点火时间(UTC+7): {get_bangkok_time(start_ts)}")
-        print(f"方向: {direction}")
-        print(f"POC: {poc:.6f}")
+        print(f"点火K线方向: {direction}")
+        print(f"近似POC: {poc:.6f}")
         print(f"最新价: {current_price:.6f}")
-        print(f"偏离: {(current_price - poc) / poc * 100:.2f}%")
+        if poc != 0:
+            print(f"偏离: {(current_price - poc) / poc * 100:.2f}%")
         print("==============================")
 
     except Exception as e:
